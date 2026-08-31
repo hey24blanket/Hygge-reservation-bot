@@ -1,891 +1,118 @@
-from pathlib import Path
-import html as htmlmod
-
-userscript = r'''// ==UserScript==
-// @name         CAMPFIT FAST - Hygge Final v1.2
-// @namespace    local.campfit.fast
-// @version      1.2.0
-// @description  휘게포레스트 우선순위 사이트 자동선택 + 캠핏 예약 진행
-// @match        https://camfit.co.kr/*
-// @grant        none
-// ==/UserScript==
-
-(() => {
-  'use strict';
-
-  const PANEL_ID = 'campfit-fast-final';
-  const STYLE_ID = 'campfit-fast-final-style';
-  const STORAGE_PRIORITY = 'campfit-fast-hygge-priority-v11';
-  const STEP_TIMEOUT = 15000;
-  const CHECK_INTERVAL = 25;
-
-  let running = false;
-  let stopRequested = false;
-
-  const KNOWN_SITES = [
-    '계곡데크 01',
-    '잔디 00','잔디 01','잔디 02','잔디 03','잔디 04','잔디 05',
-    '잔디 06','잔디 07','잔디 08','잔디 09','잔디 10','잔디 11',
-    '숲속 A01','숲속 A02','숲속 A03','숲속 A04','숲속 A05','숲속 A06',
-    '숲속 A07','숲속 A08','숲속 A10','숲속 A11','숲속 A12','숲속 A13',
-    '숲속 A14','숲속 A15','숲속 A16','숲속 A17','숲속 A18','숲속 A19','숲속 A20',
-    '숲속 C01','숲속 C02','숲속 C03','숲속 C04','숲속 C05',
-    '숲속 C06','숲속 C07','숲속 C08','숲속 C09'
-  ];
-
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-  function text(el) {
-    return String(el?.innerText ?? el?.textContent ?? '')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
-  function normalizeSiteName(value = '') {
-    return String(value)
-      .toUpperCase()
-      .replace(/숲속/g, '')
-      .replace(/[\s\-_.·]/g, '')
-      .replace(/[()[\]{}]/g, '')
-      .trim();
-  }
-
-  function isNoKidsSite(name) {
-    const raw = String(name);
-    const n = normalizeSiteName(raw);
-    return /^B\d+$/.test(n) || raw.includes('노키즈');
-  }
-
-  function looksLikeSiteName(value = '') {
-    const n = normalizeSiteName(value);
-    return (
-      /^[AC]\d{1,2}$/.test(n) ||
-      /^B\d{1,2}$/.test(n) ||
-      /^잔디\d{1,2}$/.test(n) ||
-      /^계곡데크\d{1,2}$/.test(n)
-    );
-  }
-
-  function now() {
-    const d = new Date();
-    return d.toLocaleTimeString() + '.' + String(d.getMilliseconds()).padStart(3, '0');
-  }
-
-  function log(message, type = '') {
-    console.log('[CAMPFIT FAST]', message);
-    const box = document.querySelector('#cff-log');
-    if (!box) return;
-    const row = document.createElement('div');
-    if (type) row.className = `cff-log-${type}`;
-    row.textContent = `[${now()}] ${message}`;
-    box.prepend(row);
-  }
-
-  function clearLog() {
-    const box = document.querySelector('#cff-log');
-    if (box) box.innerHTML = '';
-  }
-
-  async function waitFor(finder, description, timeout = STEP_TIMEOUT) {
-    const start = performance.now();
-    while (performance.now() - start < timeout) {
-      if (stopRequested) throw new Error('사용자가 실행을 중지했습니다.');
-      try {
-        const result = finder();
-        if (result) return result;
-      } catch {}
-      await sleep(CHECK_INTERVAL);
-    }
-    throw new Error(`${description} 찾기 시간초과`);
-  }
-
-  function clickElement(el) {
-    if (!el) throw new Error('클릭 대상이 없습니다.');
-    try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
-    try { el.focus?.(); } catch {}
-    el.click();
-  }
-
-  function rawSiteNameFromElement(el) {
-    if (!el) return '';
-    const title = el.getAttribute?.('title');
-    if (title && looksLikeSiteName(title)) return title.trim();
-    return text(el);
-  }
-
-  function getAllSiteNameElements() {
-    return [...document.querySelectorAll('p, [title]')].filter(el => {
-      if (el.closest?.(`#${PANEL_ID}`)) return false;
-      const raw = rawSiteNameFromElement(el);
-      return raw && looksLikeSiteName(raw);
-    });
-  }
-
-  function siteElementScore(el) {
-    let score = 0;
-    if (el.closest('.selectable')) score += 1000;
-    if (el.closest('.selected')) score += 1000;
-    if (el.closest('.swiper-slide')) score += 200;
-    if (el.tagName === 'P') score += 100;
-    if (el.getAttribute('title')) score += 20;
-    return score;
-  }
-
-  function findSiteNameElement(siteName) {
-    const wanted = normalizeSiteName(siteName);
-    const matches = getAllSiteNameElements().filter(el =>
-      normalizeSiteName(rawSiteNameFromElement(el)) === wanted
-    );
-    matches.sort((a, b) => siteElementScore(b) - siteElementScore(a));
-    return matches[0] || null;
-  }
-
-  function getSiteState(siteName) {
-    const nameEl = findSiteNameElement(siteName);
-    if (!nameEl) {
-      return { state: 'not-found', siteName, actualName: null, nameEl: null, card: null };
-    }
-
-    const actualName = rawSiteNameFromElement(nameEl);
-    const selected = nameEl.closest('.selected');
-    if (selected) {
-      return { state: 'selected', siteName, actualName, nameEl, card: selected };
-    }
-
-    const selectable = nameEl.closest('.selectable');
-    if (selectable) {
-      return { state: 'available', siteName, actualName, nameEl, card: selectable };
-    }
-
-    return {
-      state: 'unavailable',
-      siteName,
-      actualName,
-      nameEl,
-      card: nameEl.closest('.swiper-slide') || nameEl.parentElement
-    };
-  }
-
-  function discoverSites() {
-    const unique = new Map();
-    for (const el of getAllSiteNameElements()) {
-      const raw = rawSiteNameFromElement(el);
-      if (!raw || isNoKidsSite(raw)) continue;
-      const key = normalizeSiteName(raw);
-      if (!unique.has(key)) unique.set(key, raw);
-    }
-    return [...unique.values()];
-  }
-
-  function getSiteCatalog() {
-    const map = new Map();
-    [...KNOWN_SITES, ...discoverSites()].forEach(name => {
-      if (isNoKidsSite(name)) return;
-      const key = normalizeSiteName(name);
-      if (!map.has(key)) map.set(key, name);
-    });
-    return [...map.values()];
-  }
-
-  function loadPriority() {
-    try {
-      const result = JSON.parse(localStorage.getItem(STORAGE_PRIORITY) || '[]');
-      return Array.isArray(result) ? result : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function savePriority(list) {
-    localStorage.setItem(STORAGE_PRIORITY, JSON.stringify(list));
-  }
-
-  let priority = loadPriority();
-
-  function priorityIndex(siteName) {
-    const wanted = normalizeSiteName(siteName);
-    const index = priority.findIndex(item => normalizeSiteName(item) === wanted);
-    return index === -1 ? null : index + 1;
-  }
-
-  function toggleSite(siteName, checked) {
-    const wanted = normalizeSiteName(siteName);
-    priority = priority.filter(item => normalizeSiteName(item) !== wanted);
-    if (checked) priority.push(siteName);
-    savePriority(priority);
-    renderSiteList();
-  }
-
-  function shortSiteName(name) {
-    return String(name)
-      .replace(/^숲속\s*/i, '')
-      .replace(/^계곡데크\s*/i, '계곡')
-      .replace(/^잔디\s*/i, '잔디');
-  }
-
-  function getGroup(name) {
-    const n = normalizeSiteName(name);
-    if (n.startsWith('계곡데크')) return '계곡데크';
-    if (n.startsWith('잔디')) return '잔디존';
-    if (/^A\d+/.test(n)) return '숲속 A';
-    if (/^C\d+/.test(n)) return '숲속 C';
-    return '기타';
-  }
-
-  function siteNumber(name) {
-    const m = normalizeSiteName(name).match(/(\d+)$/);
-    return m ? Number(m[1]) : 999;
-  }
-
-  function renderSiteList() {
-    const root = document.querySelector('#cff-sites');
-    if (!root) return;
-
-    const catalog = getSiteCatalog();
-    const groups = ['계곡데크', '잔디존', '숲속 A', '숲속 C', '기타'];
-    root.innerHTML = '';
-
-    for (const group of groups) {
-      const sites = catalog
-        .filter(name => getGroup(name) === group)
-        .sort((a, b) => siteNumber(a) - siteNumber(b));
-
-      if (!sites.length) continue;
-
-      const section = document.createElement('div');
-      section.className = 'cff-site-group';
-
-      const title = document.createElement('div');
-      title.className = 'cff-site-group-title';
-      title.textContent = group;
-      section.appendChild(title);
-
-      const grid = document.createElement('div');
-      grid.className = 'cff-site-grid';
-
-      for (const siteName of sites) {
-        const info = getSiteState(siteName);
-        const rank = priorityIndex(siteName);
-
-        const label = document.createElement('label');
-        label.className = `cff-site-item cff-${info.state}`;
-
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = rank !== null;
-        cb.addEventListener('change', () => toggleSite(siteName, cb.checked));
-
-        const rankBadge = document.createElement('span');
-        rankBadge.className = 'cff-rank';
-        rankBadge.textContent = rank || '';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'cff-site-name';
-        nameEl.textContent = shortSiteName(siteName);
-
-        const dot = document.createElement('span');
-        dot.className = 'cff-state';
-        dot.textContent = info.state === 'not-found' ? '·' : '●';
-
-        label.append(cb, rankBadge, nameEl, dot);
-        grid.appendChild(label);
-      }
-
-      section.appendChild(grid);
-      root.appendChild(section);
-    }
-
-    renderPrioritySummary();
-  }
-
-  function renderPrioritySummary() {
-    const root = document.querySelector('#cff-priority-summary');
-    if (!root) return;
-
-    if (!priority.length) {
-      root.textContent = '선택된 사이트 없음';
-      return;
-    }
-
-    root.innerHTML = priority
-      .map((name, i) => `<span class="cff-priority-chip">${i + 1} ${shortSiteName(name)}</span>`)
-      .join('');
-  }
-
-  function findBestAvailableSite() {
-    for (const wantedName of priority) {
-      const result = getSiteState(wantedName);
-      if (result.state === 'available') {
-        return {
-          requestedName: wantedName,
-          actualName: result.actualName || wantedName,
-          card: result.card
-        };
-      }
-    }
-    return null;
-  }
-
-  function buttons() {
-    return [...document.querySelectorAll('button')]
-      .filter(button => !button.closest(`#${PANEL_ID}`));
-  }
-
-  function findExactButton(wanted) {
-    return buttons().find(button => text(button) === wanted) || null;
-  }
-
-  function findSiteReservationButton() {
-    const exact = document.querySelector('.reservation-bottom-button button');
-    if (
-      exact &&
-      !exact.closest(`#${PANEL_ID}`) &&
-      text(exact) === '사이트 예약하기'
-    ) return exact;
-    return findExactButton('사이트 예약하기');
-  }
-
-  function isSiteSelected(siteName) {
-    if (getSiteState(siteName).state === 'selected') return true;
-    return !!findSiteReservationButton();
-  }
-
-  function findPolicyButton() {
-    return findExactButton('확인하고 예약 계속하기');
-  }
-
-  function findFinalReservationButton() {
-    return buttons().find(button => {
-      const t = text(button);
-      return (
-        t !== '사이트 예약하기' &&
-        /\d+\s*박/.test(t) &&
-        t.includes('성인') &&
-        t.endsWith('예약하기')
-      );
-    }) || null;
-  }
-
-  function findAgreeAll() {
-    return document.querySelector('input#agree_all[type="checkbox"]');
-  }
-
-  function getAgreementCheckboxes() {
-    const master = findAgreeAll();
-    if (!master) return [];
-
-    const section = master.closest('section');
-    if (section) {
-      const boxes = [...section.querySelectorAll('input[type="checkbox"]')];
-      if (boxes.length >= 2) return boxes;
-    }
-
-    let current = master.parentElement;
-    let best = null;
-
-    for (let i = 0; i < 8 && current; i++) {
-      const boxes = [...current.querySelectorAll('input[type="checkbox"]')];
-      if (boxes.length >= 2) best = boxes;
-      if (boxes.length >= 5 && text(current).includes('약관')) return boxes;
-      current = current.parentElement;
-    }
-
-    return best || [master];
-  }
-
-  function allAgreementsChecked() {
-    const boxes = getAgreementCheckboxes();
-    return boxes.length > 0 && boxes.every(box => box.checked === true);
-  }
-
-  function clickVisibleCheckbox(checkbox) {
-    if (!checkbox) return false;
-
-    // 실제 캠핏 DOM에서 확인된 클릭 지점
-    const visual = checkbox.nextElementSibling;
-    if (visual) {
-      clickElement(visual);
-      return true;
-    }
-
-    const label = checkbox.closest('label');
-    if (label) {
-      clickElement(label);
-      return true;
-    }
-
-    return false;
-  }
-
-  async function agreeAll() {
-    const master = await waitFor(findAgreeAll, '모두 동의 checkbox');
-
-    if (allAgreementsChecked()) {
-      log('약관 전체 동의 이미 완료', 'success');
-      return true;
-    }
-
-    log('⑤ 모두 동의 실제 UI CLICK');
-
-    if (!clickVisibleCheckbox(master)) {
-      throw new Error('모두 동의 실제 클릭 UI를 찾지 못했습니다.');
-    }
-
-    try {
-      await waitFor(
-        () => allAgreementsChecked() ? true : null,
-        '약관 전체 동의 체크',
-        1800
-      );
-      await sleep(180);
-      if (allAgreementsChecked()) {
-        log(`약관 전체 동의 완료 (${getAgreementCheckboxes().length}개 확인)`, 'success');
-        return true;
-      }
-    } catch {}
-
-    log('전체동의 확인 실패 → 개별 약관 보정', 'warn');
-
-    for (const checkbox of getAgreementCheckboxes()) {
-      if (checkbox.checked) continue;
-      clickVisibleCheckbox(checkbox);
-      await sleep(35);
-    }
-
-    await waitFor(
-      () => allAgreementsChecked() ? true : null,
-      '약관 개별 체크',
-      1800
-    );
-
-    await sleep(180);
-
-    if (!allAgreementsChecked()) {
-      throw new Error('약관 체크 상태가 최종 검증을 통과하지 못했습니다.');
-    }
-
-    log(`약관 전체 동의 완료 (${getAgreementCheckboxes().length}개 최종 확인)`, 'success');
-    return true;
-  }
-
-  function findPaymentButton() {
-    return buttons().find(button =>
-      /^\d[\d,]*\s*원\s*결제하기$/.test(text(button))
-    ) || null;
-  }
-
-  function findEnabledPaymentButton() {
-    const button = findPaymentButton();
-    if (!button) return null;
-    if (button.disabled || button.hasAttribute('disabled')) return null;
-    if (button.getAttribute('aria-disabled') === 'true') return null;
-    return button;
-  }
-
-  function diagnose() {
-    renderSiteList();
-    log('──── 사이트 상태 확인 ────');
-
-    if (!priority.length) {
-      log('사이트를 먼저 체크하세요.', 'error');
-      return;
-    }
-
-    priority.forEach((siteName, index) => {
-      const result = getSiteState(siteName);
-      const display = result.actualName || siteName;
-
-      if (result.state === 'available') {
-        log(`${index + 1}. ${display} → 예약 가능`, 'success');
-      } else if (result.state === 'selected') {
-        log(`${index + 1}. ${display} → 선택됨`, 'success');
-      } else if (result.state === 'unavailable') {
-        log(`${index + 1}. ${display} → 현재 예약 불가`, 'warn');
-      } else {
-        log(`${index + 1}. ${siteName} → 현재 화면에서 미발견`, 'warn');
-      }
-    });
-
-    const best = findBestAvailableSite();
-    if (best) log(`★ 최우선 가능 사이트: ${best.actualName}`, 'success');
-    else log('현재 우선순위 중 예약 가능한 사이트 없음', 'error');
-  }
-
-  async function run(mode) {
-    if (running) {
-      log('이미 실행 중입니다.', 'warn');
-      return;
-    }
-
-    if (!priority.length) {
-      alert('먼저 원하는 사이트를 체크해서 우선순위를 만들어 주세요.');
-      return;
-    }
-
-    running = true;
-    stopRequested = false;
-    clearLog();
-
-    const started = performance.now();
-
-    try {
-      log(mode === 'live' ? '===== LIVE START =====' : '===== TEST START =====');
-      log(
-        '우선순위: ' +
-        priority.map((name, i) => `${i + 1}.${shortSiteName(name)}`).join(' → ')
-      );
-
-      log('① 예약 가능한 우선순위 사이트 탐색');
-      const best = await waitFor(findBestAvailableSite, '예약 가능한 우선순위 사이트');
-
-      log(`선택 대상: ${best.actualName}`, 'success');
-      clickElement(best.card);
-
-      await waitFor(
-        () => isSiteSelected(best.requestedName) ? true : null,
-        `${best.actualName} 선택 확인`,
-        5000
-      );
-
-      log(`${best.actualName} 선택 확인`, 'success');
-
-      log('② 사이트 예약하기 대기');
-      const siteReserve = await waitFor(findSiteReservationButton, '사이트 예약하기');
-      clickElement(siteReserve);
-      log('사이트 예약하기 CLICK', 'success');
-
-      log('③ 운영정책 페이지 대기');
-      const policy = await waitFor(findPolicyButton, '확인하고 예약 계속하기');
-      clickElement(policy);
-      log('확인하고 예약 계속하기 CLICK', 'success');
-
-      log('④ 예약정보 페이지 대기');
-      const reservation = await waitFor(findFinalReservationButton, '숙박/인원 예약하기');
-      log(`예약 버튼: ${text(reservation)}`, 'success');
-      clickElement(reservation);
-      log('예약하기 CLICK', 'success');
-
-      log('⑤ 결제 페이지 / 약관 대기');
-      await agreeAll();
-
-      log('⑥ 결제하기 버튼 대기');
-      const payment = await waitFor(findEnabledPaymentButton, '활성화된 결제하기 버튼', 5000);
-
-      const elapsed = ((performance.now() - started) / 1000).toFixed(3);
-      log(`결제 버튼 확인: ${text(payment)}`, 'success');
-
-      if (mode === 'test') {
-        log(`TEST 완료 · 결제 직전 정지 · ${elapsed}초`, 'success');
-        return;
-      }
-
-      log('⚡ 결제하기 CLICK', 'live');
-      clickElement(payment);
-
-      const finalElapsed = ((performance.now() - started) / 1000).toFixed(3);
-      log(`LIVE 완료 · ${finalElapsed}초`, 'success');
-      log('이후 결제/인증 단계는 자동화하지 않습니다.', 'success');
-
-    } catch (error) {
-      console.error('[CAMPFIT FAST]', error);
-      log(`❌ ${error.message}`, 'error');
-    } finally {
-      running = false;
-      setTimeout(renderSiteList, 300);
-    }
-  }
-
-  function resetPriority() {
-    priority = [];
-    savePriority(priority);
-    renderSiteList();
-    log('사이트 우선순위 초기화');
-  }
-
-  function stop() {
-    stopRequested = true;
-    log('실행 중지 요청', 'warn');
-  }
-
-  function installStyle() {
-    document.querySelector(`#${STYLE_ID}`)?.remove();
-
-    const style = document.createElement('style');
-    style.id = STYLE_ID;
-    style.textContent = `
-      #${PANEL_ID}{
-        position:fixed;right:16px;bottom:16px;width:430px;
-        max-height:calc(100vh - 32px);overflow:hidden;z-index:2147483647;
-        background:rgba(20,20,23,.985);color:#fff;border-radius:18px;
-        box-shadow:0 20px 65px rgba(0,0,0,.42);
-        font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-        padding:17px;
-      }
-      #${PANEL_ID} *{box-sizing:border-box}
-      #${PANEL_ID} h2{margin:0;font-size:18px}
-      .cff-subtitle{margin-top:4px;font-size:10px;opacity:.58}
-      .cff-section-title{margin-top:13px;margin-bottom:6px;font-size:11px;font-weight:800;opacity:.85}
-      #cff-sites{
-        max-height:295px;overflow-y:auto;border:1px solid rgba(255,255,255,.12);
-        border-radius:11px;padding:9px;
-      }
-      .cff-site-group + .cff-site-group{margin-top:10px}
-      .cff-site-group-title{font-size:9px;font-weight:800;opacity:.48;margin-bottom:4px}
-      .cff-site-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
-      .cff-site-item{
-        position:relative;display:flex;align-items:center;min-width:0;gap:3px;height:27px;
-        padding:3px 5px;border-radius:6px;background:rgba(255,255,255,.055);
-        cursor:pointer;font-size:9px;user-select:none;
-      }
-      .cff-site-item:hover{background:rgba(255,255,255,.11)}
-      .cff-site-item input{width:11px;height:11px;margin:0}
-      .cff-site-name{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-      .cff-rank{
-        display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;
-        flex-shrink:0;border-radius:50%;background:#00dd87;color:#071c12;
-        font-weight:900;font-size:8px;
-      }
-      .cff-rank:empty{display:none}
-      .cff-state{font-size:7px;opacity:.45}
-      .cff-available .cff-state{color:#00df82;opacity:1}
-      .cff-selected .cff-state{color:#5ee7ff;opacity:1}
-      .cff-unavailable .cff-state{color:#85858c;opacity:.65}
-      #cff-priority-summary{
-        display:flex;flex-wrap:wrap;gap:4px;min-height:25px;padding:6px;border-radius:8px;
-        background:rgba(255,255,255,.045);font-size:9px;
-      }
-      .cff-priority-chip{
-        padding:3px 5px;border-radius:5px;background:rgba(0,221,135,.15);color:#77f2bd;
-      }
-      .cff-toolbar{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
-      #${PANEL_ID} button{
-        border:0;border-radius:9px;padding:10px 7px;cursor:pointer;font-size:11px;font-weight:800;
-      }
-      #cff-status{grid-column:1/-1;background:#303034;color:#fff}
-      #cff-test{background:#fff;color:#111}
-      #cff-live{background:#00df82;color:#052517}
-      #cff-reset{background:#303034;color:#ddd}
-      #cff-stop{background:#555;color:#fff}
-      #cff-log{
-        margin-top:9px;padding-top:8px;border-top:1px solid rgba(255,255,255,.12);
-        max-height:145px;overflow-y:auto;font-family:Consolas,monospace;
-        font-size:9px;line-height:1.5;word-break:break-all;
-      }
-      .cff-log-success{color:#6ff0ad}
-      .cff-log-warn{color:#ffd273}
-      .cff-log-error{color:#ff8585}
-      .cff-log-live{color:#57ddff;font-weight:900}
-    `;
-    document.head.appendChild(style);
-  }
-
-  function installPanel() {
-    document.querySelector(`#${PANEL_ID}`)?.remove();
-
-    const panel = document.createElement('div');
-    panel.id = PANEL_ID;
-    panel.innerHTML = `
-      <h2>CAMPFIT FAST</h2>
-      <div class="cff-subtitle">Hygge Forest · DOM Final v1.2</div>
-
-      <div class="cff-section-title">사이트 선택 · 체크한 순서가 우선순위</div>
-      <div id="cff-sites"></div>
-
-      <div class="cff-section-title">현재 우선순위</div>
-      <div id="cff-priority-summary"></div>
-
-      <div class="cff-toolbar">
-        <button id="cff-status">🔎 현재 예약 가능 상태 갱신</button>
-        <button id="cff-test">▶ TEST · 결제 직전</button>
-        <button id="cff-live">⚡ LIVE · 결제하기</button>
-        <button id="cff-reset">우선순위 초기화</button>
-        <button id="cff-stop">실행 중지</button>
-      </div>
-
-      <div id="cff-log"></div>
-    `;
-
-    document.body.appendChild(panel);
-
-    document.querySelector('#cff-status').addEventListener('click', diagnose);
-    document.querySelector('#cff-test').addEventListener('click', () => run('test'));
-
-    document.querySelector('#cff-live').addEventListener('click', () => {
-      if (!priority.length) {
-        alert('사이트 우선순위를 먼저 선택하세요.');
-        return;
-      }
-
-      const list = priority
-        .map((name, i) => `${i + 1}. ${shortSiteName(name)}`)
-        .join('\n');
-
-      const ok = confirm(
-        `LIVE 예약을 실행합니다.\n\n우선순위\n${list}\n\n` +
-        `마지막 결제하기 버튼까지 실제 클릭합니다.\n` +
-        `결제서비스/인증 이후는 자동화하지 않습니다.\n\n실행할까요?`
-      );
-
-      if (ok) run('live');
-    });
-
-    document.querySelector('#cff-reset').addEventListener('click', resetPriority);
-    document.querySelector('#cff-stop').addEventListener('click', stop);
-
-    renderSiteList();
-    log('CAMPFIT FAST v1.2 준비 완료');
-  }
-
-  let renderTimer = null;
-
-  function startPageObserver() {
-    const target = document.querySelector('#root');
-    if (!target) return;
-
-    const observer = new MutationObserver(() => {
-      if (running) return;
-      clearTimeout(renderTimer);
-      renderTimer = setTimeout(renderSiteList, 180);
-    });
-
-    observer.observe(target, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['class']
-    });
-  }
-
-  function boot() {
-    installStyle();
-    installPanel();
-    startPageObserver();
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
-  } else {
-    boot();
-  }
-})();'''
-
-escaped_code = htmlmod.escape(userscript)
-
-page = f'''<!doctype html>
+<!doctype html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CAMPFIT FAST 설치 가이드</title>
 <style>
-:root {{
+:root {
   --bg:#faf7f2; --ink:#1e1d1a; --muted:#8c877f; --yellow:#f6c84a;
   --cream:#fff5d7; --pink:#f4dddd; --lav:#e9e0f7; --sage:#dcebd9;
   --card:#fff; --line:#eee7de; --shadow:0 14px 36px rgba(56,46,31,.08);
-}}
-*{{box-sizing:border-box}}
-html{{scroll-behavior:smooth}}
-body{{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",Arial,sans-serif;line-height:1.6}}
-button,a{{font:inherit}}
-a{{color:inherit;text-decoration:none}}
-.wrap{{width:min(980px,calc(100% - 28px));margin:auto;padding:28px 0 90px}}
-.top{{display:flex;align-items:center;justify-content:space-between;gap:18px}}
-.kicker{{font-size:13px;color:var(--muted);font-weight:700}}
-h1{{margin:5px 0 8px;font-size:clamp(34px,7vw,58px);letter-spacing:-.055em;line-height:1}}
-.top p{{margin:0;color:var(--muted);max-width:680px}}
-.avatar{{width:52px;height:52px;border-radius:50%;background:var(--yellow);display:grid;place-items:center;font-size:22px;box-shadow:var(--shadow)}}
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",Arial,sans-serif;line-height:1.6}
+button,a{font:inherit}
+a{color:inherit;text-decoration:none}
+.wrap{width:min(980px,calc(100% - 28px));margin:auto;padding:28px 0 90px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:18px}
+.kicker{font-size:13px;color:var(--muted);font-weight:700}
+h1{margin:5px 0 8px;font-size:clamp(34px,7vw,58px);letter-spacing:-.055em;line-height:1}
+.top p{margin:0;color:var(--muted);max-width:680px}
+.avatar{width:52px;height:52px;border-radius:50%;background:var(--yellow);display:grid;place-items:center;font-size:22px;box-shadow:var(--shadow)}
 
-.steps-nav{{display:flex;gap:10px;overflow:auto;padding:22px 2px 6px;scrollbar-width:none}}
-.steps-nav::-webkit-scrollbar{{display:none}}
-.navstep{{min-width:76px;text-align:center;color:#777;font-size:12px}}
-.navstep .dot{{width:44px;height:44px;border-radius:50%;background:#fff;display:grid;place-items:center;margin:7px auto 0;font-weight:900;box-shadow:0 5px 14px rgba(0,0,0,.05)}}
-.navstep.active .dot{{background:var(--yellow);color:#3d2d05}}
+.steps-nav{display:flex;gap:10px;overflow:auto;padding:22px 2px 6px;scrollbar-width:none}
+.steps-nav::-webkit-scrollbar{display:none}
+.navstep{min-width:76px;text-align:center;color:#777;font-size:12px}
+.navstep .dot{width:44px;height:44px;border-radius:50%;background:#fff;display:grid;place-items:center;margin:7px auto 0;font-weight:900;box-shadow:0 5px 14px rgba(0,0,0,.05)}
+.navstep.active .dot{background:var(--yellow);color:#3d2d05}
 
-.section-head{{display:flex;align-items:end;justify-content:space-between;gap:16px;margin:30px 0 14px}}
-.section-head h2{{margin:0;font-size:28px;letter-spacing:-.04em}}
-.section-head span{{color:var(--muted);font-size:13px}}
+.section-head{display:flex;align-items:end;justify-content:space-between;gap:16px;margin:30px 0 14px}
+.section-head h2{margin:0;font-size:28px;letter-spacing:-.04em}
+.section-head span{color:var(--muted);font-size:13px}
 
-.hero-card{{position:relative;overflow:hidden;background:linear-gradient(180deg,#f9cf61,#f5c146);border-radius:28px;padding:26px;min-height:230px;box-shadow:var(--shadow)}}
-.hero-card h2{{margin:0 0 8px;font-size:31px;letter-spacing:-.045em}}
-.hero-card p{{margin:0;color:#654f18;max-width:620px}}
-.hero-actions{{display:flex;flex-wrap:wrap;gap:9px;margin-top:18px}}
-.btn{{border:0;border-radius:14px;padding:13px 16px;font-weight:850;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px}}
-.btn.white{{background:#fff;color:#24211b}}
-.btn.dark{{background:#27231d;color:#fff}}
-.btn.soft{{background:rgba(255,255,255,.6);color:#5d4815}}
-.sun{{position:absolute;right:42px;bottom:30px;width:90px;height:90px;border-radius:50%;background:#ffac22;display:grid;place-items:center;font-size:36px;box-shadow:0 0 0 10px rgba(255,255,255,.12)}}
+.hero-card{position:relative;overflow:hidden;background:linear-gradient(180deg,#f9cf61,#f5c146);border-radius:28px;padding:26px;min-height:230px;box-shadow:var(--shadow)}
+.hero-card h2{margin:0 0 8px;font-size:31px;letter-spacing:-.045em}
+.hero-card p{margin:0;color:#654f18;max-width:620px}
+.hero-actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:18px}
+.btn{border:0;border-radius:14px;padding:13px 16px;font-weight:850;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.btn.white{background:#fff;color:#24211b}
+.btn.dark{background:#27231d;color:#fff}
+.btn.soft{background:rgba(255,255,255,.6);color:#5d4815}
+.sun{position:absolute;right:42px;bottom:30px;width:90px;height:90px;border-radius:50%;background:#ffac22;display:grid;place-items:center;font-size:36px;box-shadow:0 0 0 10px rgba(255,255,255,.12)}
 
-.grid{{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
-.card{{background:#fff;border-radius:24px;padding:22px;box-shadow:var(--shadow)}}
-.card.pink{{background:var(--pink)}} .card.lav{{background:var(--lav)}} .card.sage{{background:var(--sage)}} .card.cream{{background:var(--cream)}}
-.card h3{{margin:0 0 7px;font-size:20px;letter-spacing:-.035em}}
-.card p{{margin:0;color:#514d47;font-size:14px}}
-.tag{{display:inline-flex;margin-top:12px;background:rgba(255,255,255,.75);border-radius:999px;padding:5px 10px;font-size:11px;font-weight:800;color:#655d54}}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.card{background:#fff;border-radius:24px;padding:22px;box-shadow:var(--shadow)}
+.card.pink{background:var(--pink)} .card.lav{background:var(--lav)} .card.sage{background:var(--sage)} .card.cream{background:var(--cream)}
+.card h3{margin:0 0 7px;font-size:20px;letter-spacing:-.035em}
+.card p{margin:0;color:#514d47;font-size:14px}
+.tag{display:inline-flex;margin-top:12px;background:rgba(255,255,255,.75);border-radius:999px;padding:5px 10px;font-size:11px;font-weight:800;color:#655d54}
 
-.how{{display:grid;gap:12px}}
-.howrow{{display:grid;grid-template-columns:58px 1fr;gap:15px;background:#fff;border-radius:24px;padding:18px;box-shadow:var(--shadow)}}
-.no{{width:58px;height:58px;border-radius:18px;background:#fff3c9;color:#9b6c08;display:grid;place-items:center;font-size:20px;font-weight:900}}
-.howrow h3{{margin:2px 0 5px;font-size:19px}}
-.howrow p{{margin:0;color:#5a5650;font-size:14px}}
+.how{display:grid;gap:12px}
+.howrow{display:grid;grid-template-columns:58px 1fr;gap:15px;background:#fff;border-radius:24px;padding:18px;box-shadow:var(--shadow)}
+.no{width:58px;height:58px;border-radius:18px;background:#fff3c9;color:#9b6c08;display:grid;place-items:center;font-size:20px;font-weight:900}
+.howrow h3{margin:2px 0 5px;font-size:19px}
+.howrow p{margin:0;color:#5a5650;font-size:14px}
 
-.browser{{background:#fff;border-radius:22px;overflow:hidden;box-shadow:var(--shadow);border:1px solid var(--line);margin-top:14px}}
-.browserbar{{height:56px;background:#f3f1ed;display:flex;align-items:center;gap:9px;padding:0 14px;border-bottom:1px solid #e6e0d8}}
-.traffic{{display:flex;gap:6px}} .traffic i{{width:9px;height:9px;border-radius:50%;display:block;background:#d9d4cd}}
-.address{{height:32px;flex:1;background:#fff;border-radius:10px;display:flex;align-items:center;padding:0 12px;color:#969087;font-size:12px}}
-.toolbar{{display:flex;align-items:center;gap:10px}}
-.puzzle{{position:relative;width:30px;height:30px;border-radius:9px;background:#fff;display:grid;place-items:center;font-size:17px}}
-.puzzle:after{{content:"";position:absolute;inset:-6px;border:2px solid var(--yellow);border-radius:13px;animation:pulse 1.5s ease-in-out infinite}}
-@keyframes pulse{{0%,100%{{opacity:.35;transform:scale(.95)}}50%{{opacity:1;transform:scale(1.08)}}}}
-.profile{{width:28px;height:28px;border-radius:50%;background:#d5e2cc}}
-.browserbody{{padding:20px;min-height:160px;background:#fbfaf8}}
-.extmenu{{width:min(380px,100%);margin-left:auto;background:#fff;border-radius:16px;border:1px solid #eee8df;box-shadow:0 16px 38px rgba(45,36,25,.12);overflow:hidden}}
-.exthead{{padding:13px 14px;border-bottom:1px solid #eee8df;font-weight:850}}
-.extrow{{display:grid;grid-template-columns:34px 1fr 32px;align-items:center;gap:10px;padding:12px 14px}}
-.tmicon{{width:30px;height:30px;border-radius:8px;background:#111;position:relative}}
-.tmicon:before,.tmicon:after{{content:"";position:absolute;bottom:6px;width:9px;height:9px;border-radius:50%;background:#fff}}
-.tmicon:before{{left:5px}} .tmicon:after{{right:5px}}
-.pin{{font-size:20px;color:#d29b00;position:relative}}
-.pin:after{{content:"여기를 클릭";position:absolute;right:18px;top:25px;white-space:nowrap;background:var(--yellow);padding:4px 7px;border-radius:8px;font-size:10px;color:#4b3808;font-weight:900}}
+.browser{background:#fff;border-radius:22px;overflow:hidden;box-shadow:var(--shadow);border:1px solid var(--line);margin-top:14px}
+.browserbar{height:56px;background:#f3f1ed;display:flex;align-items:center;gap:9px;padding:0 14px;border-bottom:1px solid #e6e0d8}
+.traffic{display:flex;gap:6px} .traffic i{width:9px;height:9px;border-radius:50%;display:block;background:#d9d4cd}
+.address{height:32px;flex:1;background:#fff;border-radius:10px;display:flex;align-items:center;padding:0 12px;color:#969087;font-size:12px}
+.toolbar{display:flex;align-items:center;gap:10px}
+.puzzle{position:relative;width:30px;height:30px;border-radius:9px;background:#fff;display:grid;place-items:center;font-size:17px}
+.puzzle:after{content:"";position:absolute;inset:-6px;border:2px solid var(--yellow);border-radius:13px;animation:pulse 1.5s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.35;transform:scale(.95)}50%{opacity:1;transform:scale(1.08)}}
+.profile{width:28px;height:28px;border-radius:50%;background:#d5e2cc}
+.browserbody{padding:20px;min-height:160px;background:#fbfaf8}
+.extmenu{width:min(380px,100%);margin-left:auto;background:#fff;border-radius:16px;border:1px solid #eee8df;box-shadow:0 16px 38px rgba(45,36,25,.12);overflow:hidden}
+.exthead{padding:13px 14px;border-bottom:1px solid #eee8df;font-weight:850}
+.extrow{display:grid;grid-template-columns:34px 1fr 32px;align-items:center;gap:10px;padding:12px 14px}
+.tmicon{width:30px;height:30px;border-radius:8px;background:#111;position:relative}
+.tmicon:before,.tmicon:after{content:"";position:absolute;bottom:6px;width:9px;height:9px;border-radius:50%;background:#fff}
+.tmicon:before{left:5px} .tmicon:after{right:5px}
+.pin{font-size:20px;color:#d29b00;position:relative}
+.pin:after{content:"여기를 클릭";position:absolute;right:18px;top:25px;white-space:nowrap;background:var(--yellow);padding:4px 7px;border-radius:8px;font-size:10px;color:#4b3808;font-weight:900}
 
-.manage{{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
-.settings-card{{background:#fff;border-radius:20px;box-shadow:var(--shadow);padding:18px}}
-.settings-line{{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #eee8df;font-size:14px}}
-.settings-line:last-child{{border-bottom:0}}
-.switch{{width:42px;height:24px;border-radius:999px;background:#e5e1db;padding:3px}}
-.switch.on{{background:#f4c746}} .switch b{{display:block;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 5px rgba(0,0,0,.12)}} .switch.on b{{margin-left:18px}}
+.manage{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.settings-card{background:#fff;border-radius:20px;box-shadow:var(--shadow);padding:18px}
+.settings-line{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #eee8df;font-size:14px}
+.settings-line:last-child{border-bottom:0}
+.switch{width:42px;height:24px;border-radius:999px;background:#e5e1db;padding:3px}
+.switch.on{background:#f4c746} .switch b{display:block;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 5px rgba(0,0,0,.12)} .switch.on b{margin-left:18px}
 
-.code-card{{background:#191918;color:#f3f1eb;border-radius:24px;overflow:hidden;box-shadow:var(--shadow)}}
-.code-top{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid #34332f}}
-.code-top strong{{font-size:14px}} .code-actions{{display:flex;gap:7px}}
-.codebtn{{border:0;background:#30302d;color:#fff;border-radius:10px;padding:8px 11px;cursor:pointer;font-weight:800;font-size:12px}}
-.codebtn.copy{{background:var(--yellow);color:#342707}}
-.preview{{margin:0;padding:16px;white-space:pre;overflow:auto;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#d8d7d2;background:#1d1d1c}}
-.fullcode{{display:none;width:100%;height:520px;resize:vertical;border:0;outline:0;padding:16px;background:#171716;color:#e8e7e2;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}}
-.fullcode.show{{display:block}}
+.code-card{background:#191918;color:#f3f1eb;border-radius:24px;overflow:hidden;box-shadow:var(--shadow)}
+.code-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid #34332f}
+.code-top strong{font-size:14px} .code-actions{display:flex;gap:7px}
+.codebtn{border:0;background:#30302d;color:#fff;border-radius:10px;padding:8px 11px;cursor:pointer;font-weight:800;font-size:12px}
+.codebtn.copy{background:var(--yellow);color:#342707}
+.preview{margin:0;padding:16px;white-space:pre;overflow:auto;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#d8d7d2;background:#1d1d1c}
+.fullcode{display:none;width:100%;height:520px;resize:vertical;border:0;outline:0;padding:16px;background:#171716;color:#e8e7e2;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.fullcode.show{display:block}
 
-.editor{{background:#fff;border:1px solid var(--line);border-radius:22px;box-shadow:var(--shadow);overflow:hidden}}
-.edtabs{{display:flex;gap:7px;padding:11px 13px;background:#f3f1ed;border-bottom:1px solid #e5dfd6;font-size:12px}}
-.edtab{{padding:6px 10px;border-radius:8px;background:#fff;font-weight:800}}
-.edbody{{display:grid;grid-template-columns:48px 1fr;min-height:210px}}
-.lines{{padding:14px 10px;text-align:right;background:#f7f5f1;color:#b2aba1;font:12px/1.6 monospace}}
-.edcode{{padding:14px;background:#fff;font:12px/1.6 monospace;overflow:auto;white-space:pre;color:#38342e}}
-.savehint{{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border-top:1px solid #eee8df;background:#fbfaf8;font-size:13px}}
-.key{{display:inline-flex;align-items:center;padding:4px 8px;border-radius:7px;background:#ece8e1;box-shadow:inset 0 -1px 0 #cfc8be;font-weight:850}}
+.editor{background:#fff;border:1px solid var(--line);border-radius:22px;box-shadow:var(--shadow);overflow:hidden}
+.edtabs{display:flex;gap:7px;padding:11px 13px;background:#f3f1ed;border-bottom:1px solid #e5dfd6;font-size:12px}
+.edtab{padding:6px 10px;border-radius:8px;background:#fff;font-weight:800}
+.edbody{display:grid;grid-template-columns:48px 1fr;min-height:210px}
+.lines{padding:14px 10px;text-align:right;background:#f7f5f1;color:#b2aba1;font:12px/1.6 monospace}
+.edcode{padding:14px;background:#fff;font:12px/1.6 monospace;overflow:auto;white-space:pre;color:#38342e}
+.savehint{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border-top:1px solid #eee8df;background:#fbfaf8;font-size:13px}
+.key{display:inline-flex;align-items:center;padding:4px 8px;border-radius:7px;background:#ece8e1;box-shadow:inset 0 -1px 0 #cfc8be;font-weight:850}
 
-.final{{background:#dcebd9;border-radius:26px;padding:24px;box-shadow:var(--shadow)}}
-.final h2{{margin:0 0 7px;font-size:26px;letter-spacing:-.04em}}
-.final p{{margin:0;color:#4f5b4b}}
-.final .btn{{margin-top:16px;background:#fff}}
+.final{background:#dcebd9;border-radius:26px;padding:24px;box-shadow:var(--shadow)}
+.final h2{margin:0 0 7px;font-size:26px;letter-spacing:-.04em}
+.final p{margin:0;color:#4f5b4b}
+.final .btn{margin-top:16px;background:#fff}
 
-.note{{margin-top:12px;color:#7e776e;font-size:12px}}
-footer{{text-align:center;color:#9a9389;font-size:12px;padding-top:28px}}
+.note{margin-top:12px;color:#7e776e;font-size:12px}
+footer{text-align:center;color:#9a9389;font-size:12px;padding-top:28px}
 
-@media(max-width:760px){{
-  .grid,.manage{{grid-template-columns:1fr}}
-  .sun{{opacity:.55}}
-  .hero-card{{min-height:260px}}
-  .howrow{{grid-template-columns:48px 1fr}} .no{{width:48px;height:48px}}
-}}
+@media(max-width:760px){
+  .grid,.manage{grid-template-columns:1fr}
+  .sun{opacity:.55}
+  .hero-card{min-height:260px}
+  .howrow{grid-template-columns:48px 1fr} .no{width:48px;height:48px}
+}
 </style>
 </head>
 <body>
@@ -999,7 +226,773 @@ footer{{text-align:center;color:#9a9389;font-size:12px;padding-top:28px}}
 // @match        https://camfit.co.kr/*
 // ...
 // 휘게 사이트 우선순위 → 예약 흐름 → 모두동의 → 결제 직전/결제 클릭</pre>
-    <textarea id="fullCode" class="fullcode" spellcheck="false">{escaped_code}</textarea>
+    <textarea id="fullCode" class="fullcode" spellcheck="false">// ==UserScript==
+// @name         CAMPFIT FAST - Hygge Final v1.2
+// @namespace    local.campfit.fast
+// @version      1.2.0
+// @description  휘게포레스트 우선순위 사이트 자동선택 + 캠핏 예약 진행
+// @match        https://camfit.co.kr/*
+// @grant        none
+// ==/UserScript==
+
+(() =&gt; {
+  &#x27;use strict&#x27;;
+
+  const PANEL_ID = &#x27;campfit-fast-final&#x27;;
+  const STYLE_ID = &#x27;campfit-fast-final-style&#x27;;
+  const STORAGE_PRIORITY = &#x27;campfit-fast-hygge-priority-v11&#x27;;
+  const STEP_TIMEOUT = 15000;
+  const CHECK_INTERVAL = 25;
+
+  let running = false;
+  let stopRequested = false;
+
+  const KNOWN_SITES = [
+    &#x27;계곡데크 01&#x27;,
+    &#x27;잔디 00&#x27;,&#x27;잔디 01&#x27;,&#x27;잔디 02&#x27;,&#x27;잔디 03&#x27;,&#x27;잔디 04&#x27;,&#x27;잔디 05&#x27;,
+    &#x27;잔디 06&#x27;,&#x27;잔디 07&#x27;,&#x27;잔디 08&#x27;,&#x27;잔디 09&#x27;,&#x27;잔디 10&#x27;,&#x27;잔디 11&#x27;,
+    &#x27;숲속 A01&#x27;,&#x27;숲속 A02&#x27;,&#x27;숲속 A03&#x27;,&#x27;숲속 A04&#x27;,&#x27;숲속 A05&#x27;,&#x27;숲속 A06&#x27;,
+    &#x27;숲속 A07&#x27;,&#x27;숲속 A08&#x27;,&#x27;숲속 A10&#x27;,&#x27;숲속 A11&#x27;,&#x27;숲속 A12&#x27;,&#x27;숲속 A13&#x27;,
+    &#x27;숲속 A14&#x27;,&#x27;숲속 A15&#x27;,&#x27;숲속 A16&#x27;,&#x27;숲속 A17&#x27;,&#x27;숲속 A18&#x27;,&#x27;숲속 A19&#x27;,&#x27;숲속 A20&#x27;,
+    &#x27;숲속 C01&#x27;,&#x27;숲속 C02&#x27;,&#x27;숲속 C03&#x27;,&#x27;숲속 C04&#x27;,&#x27;숲속 C05&#x27;,
+    &#x27;숲속 C06&#x27;,&#x27;숲속 C07&#x27;,&#x27;숲속 C08&#x27;,&#x27;숲속 C09&#x27;
+  ];
+
+  const sleep = ms =&gt; new Promise(r =&gt; setTimeout(r, ms));
+
+  function text(el) {
+    return String(el?.innerText ?? el?.textContent ?? &#x27;&#x27;)
+      .replace(/\s+/g, &#x27; &#x27;)
+      .trim();
+  }
+
+  function normalizeSiteName(value = &#x27;&#x27;) {
+    return String(value)
+      .toUpperCase()
+      .replace(/숲속/g, &#x27;&#x27;)
+      .replace(/[\s\-_.·]/g, &#x27;&#x27;)
+      .replace(/[()[\]{}]/g, &#x27;&#x27;)
+      .trim();
+  }
+
+  function isNoKidsSite(name) {
+    const raw = String(name);
+    const n = normalizeSiteName(raw);
+    return /^B\d+$/.test(n) || raw.includes(&#x27;노키즈&#x27;);
+  }
+
+  function looksLikeSiteName(value = &#x27;&#x27;) {
+    const n = normalizeSiteName(value);
+    return (
+      /^[AC]\d{1,2}$/.test(n) ||
+      /^B\d{1,2}$/.test(n) ||
+      /^잔디\d{1,2}$/.test(n) ||
+      /^계곡데크\d{1,2}$/.test(n)
+    );
+  }
+
+  function now() {
+    const d = new Date();
+    return d.toLocaleTimeString() + &#x27;.&#x27; + String(d.getMilliseconds()).padStart(3, &#x27;0&#x27;);
+  }
+
+  function log(message, type = &#x27;&#x27;) {
+    console.log(&#x27;[CAMPFIT FAST]&#x27;, message);
+    const box = document.querySelector(&#x27;#cff-log&#x27;);
+    if (!box) return;
+    const row = document.createElement(&#x27;div&#x27;);
+    if (type) row.className = `cff-log-${type}`;
+    row.textContent = `[${now()}] ${message}`;
+    box.prepend(row);
+  }
+
+  function clearLog() {
+    const box = document.querySelector(&#x27;#cff-log&#x27;);
+    if (box) box.innerHTML = &#x27;&#x27;;
+  }
+
+  async function waitFor(finder, description, timeout = STEP_TIMEOUT) {
+    const start = performance.now();
+    while (performance.now() - start &lt; timeout) {
+      if (stopRequested) throw new Error(&#x27;사용자가 실행을 중지했습니다.&#x27;);
+      try {
+        const result = finder();
+        if (result) return result;
+      } catch {}
+      await sleep(CHECK_INTERVAL);
+    }
+    throw new Error(`${description} 찾기 시간초과`);
+  }
+
+  function clickElement(el) {
+    if (!el) throw new Error(&#x27;클릭 대상이 없습니다.&#x27;);
+    try { el.scrollIntoView({ block: &#x27;center&#x27;, inline: &#x27;center&#x27; }); } catch {}
+    try { el.focus?.(); } catch {}
+    el.click();
+  }
+
+  function rawSiteNameFromElement(el) {
+    if (!el) return &#x27;&#x27;;
+    const title = el.getAttribute?.(&#x27;title&#x27;);
+    if (title &amp;&amp; looksLikeSiteName(title)) return title.trim();
+    return text(el);
+  }
+
+  function getAllSiteNameElements() {
+    return [...document.querySelectorAll(&#x27;p, [title]&#x27;)].filter(el =&gt; {
+      if (el.closest?.(`#${PANEL_ID}`)) return false;
+      const raw = rawSiteNameFromElement(el);
+      return raw &amp;&amp; looksLikeSiteName(raw);
+    });
+  }
+
+  function siteElementScore(el) {
+    let score = 0;
+    if (el.closest(&#x27;.selectable&#x27;)) score += 1000;
+    if (el.closest(&#x27;.selected&#x27;)) score += 1000;
+    if (el.closest(&#x27;.swiper-slide&#x27;)) score += 200;
+    if (el.tagName === &#x27;P&#x27;) score += 100;
+    if (el.getAttribute(&#x27;title&#x27;)) score += 20;
+    return score;
+  }
+
+  function findSiteNameElement(siteName) {
+    const wanted = normalizeSiteName(siteName);
+    const matches = getAllSiteNameElements().filter(el =&gt;
+      normalizeSiteName(rawSiteNameFromElement(el)) === wanted
+    );
+    matches.sort((a, b) =&gt; siteElementScore(b) - siteElementScore(a));
+    return matches[0] || null;
+  }
+
+  function getSiteState(siteName) {
+    const nameEl = findSiteNameElement(siteName);
+    if (!nameEl) {
+      return { state: &#x27;not-found&#x27;, siteName, actualName: null, nameEl: null, card: null };
+    }
+
+    const actualName = rawSiteNameFromElement(nameEl);
+    const selected = nameEl.closest(&#x27;.selected&#x27;);
+    if (selected) {
+      return { state: &#x27;selected&#x27;, siteName, actualName, nameEl, card: selected };
+    }
+
+    const selectable = nameEl.closest(&#x27;.selectable&#x27;);
+    if (selectable) {
+      return { state: &#x27;available&#x27;, siteName, actualName, nameEl, card: selectable };
+    }
+
+    return {
+      state: &#x27;unavailable&#x27;,
+      siteName,
+      actualName,
+      nameEl,
+      card: nameEl.closest(&#x27;.swiper-slide&#x27;) || nameEl.parentElement
+    };
+  }
+
+  function discoverSites() {
+    const unique = new Map();
+    for (const el of getAllSiteNameElements()) {
+      const raw = rawSiteNameFromElement(el);
+      if (!raw || isNoKidsSite(raw)) continue;
+      const key = normalizeSiteName(raw);
+      if (!unique.has(key)) unique.set(key, raw);
+    }
+    return [...unique.values()];
+  }
+
+  function getSiteCatalog() {
+    const map = new Map();
+    [...KNOWN_SITES, ...discoverSites()].forEach(name =&gt; {
+      if (isNoKidsSite(name)) return;
+      const key = normalizeSiteName(name);
+      if (!map.has(key)) map.set(key, name);
+    });
+    return [...map.values()];
+  }
+
+  function loadPriority() {
+    try {
+      const result = JSON.parse(localStorage.getItem(STORAGE_PRIORITY) || &#x27;[]&#x27;);
+      return Array.isArray(result) ? result : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function savePriority(list) {
+    localStorage.setItem(STORAGE_PRIORITY, JSON.stringify(list));
+  }
+
+  let priority = loadPriority();
+
+  function priorityIndex(siteName) {
+    const wanted = normalizeSiteName(siteName);
+    const index = priority.findIndex(item =&gt; normalizeSiteName(item) === wanted);
+    return index === -1 ? null : index + 1;
+  }
+
+  function toggleSite(siteName, checked) {
+    const wanted = normalizeSiteName(siteName);
+    priority = priority.filter(item =&gt; normalizeSiteName(item) !== wanted);
+    if (checked) priority.push(siteName);
+    savePriority(priority);
+    renderSiteList();
+  }
+
+  function shortSiteName(name) {
+    return String(name)
+      .replace(/^숲속\s*/i, &#x27;&#x27;)
+      .replace(/^계곡데크\s*/i, &#x27;계곡&#x27;)
+      .replace(/^잔디\s*/i, &#x27;잔디&#x27;);
+  }
+
+  function getGroup(name) {
+    const n = normalizeSiteName(name);
+    if (n.startsWith(&#x27;계곡데크&#x27;)) return &#x27;계곡데크&#x27;;
+    if (n.startsWith(&#x27;잔디&#x27;)) return &#x27;잔디존&#x27;;
+    if (/^A\d+/.test(n)) return &#x27;숲속 A&#x27;;
+    if (/^C\d+/.test(n)) return &#x27;숲속 C&#x27;;
+    return &#x27;기타&#x27;;
+  }
+
+  function siteNumber(name) {
+    const m = normalizeSiteName(name).match(/(\d+)$/);
+    return m ? Number(m[1]) : 999;
+  }
+
+  function renderSiteList() {
+    const root = document.querySelector(&#x27;#cff-sites&#x27;);
+    if (!root) return;
+
+    const catalog = getSiteCatalog();
+    const groups = [&#x27;계곡데크&#x27;, &#x27;잔디존&#x27;, &#x27;숲속 A&#x27;, &#x27;숲속 C&#x27;, &#x27;기타&#x27;];
+    root.innerHTML = &#x27;&#x27;;
+
+    for (const group of groups) {
+      const sites = catalog
+        .filter(name =&gt; getGroup(name) === group)
+        .sort((a, b) =&gt; siteNumber(a) - siteNumber(b));
+
+      if (!sites.length) continue;
+
+      const section = document.createElement(&#x27;div&#x27;);
+      section.className = &#x27;cff-site-group&#x27;;
+
+      const title = document.createElement(&#x27;div&#x27;);
+      title.className = &#x27;cff-site-group-title&#x27;;
+      title.textContent = group;
+      section.appendChild(title);
+
+      const grid = document.createElement(&#x27;div&#x27;);
+      grid.className = &#x27;cff-site-grid&#x27;;
+
+      for (const siteName of sites) {
+        const info = getSiteState(siteName);
+        const rank = priorityIndex(siteName);
+
+        const label = document.createElement(&#x27;label&#x27;);
+        label.className = `cff-site-item cff-${info.state}`;
+
+        const cb = document.createElement(&#x27;input&#x27;);
+        cb.type = &#x27;checkbox&#x27;;
+        cb.checked = rank !== null;
+        cb.addEventListener(&#x27;change&#x27;, () =&gt; toggleSite(siteName, cb.checked));
+
+        const rankBadge = document.createElement(&#x27;span&#x27;);
+        rankBadge.className = &#x27;cff-rank&#x27;;
+        rankBadge.textContent = rank || &#x27;&#x27;;
+
+        const nameEl = document.createElement(&#x27;span&#x27;);
+        nameEl.className = &#x27;cff-site-name&#x27;;
+        nameEl.textContent = shortSiteName(siteName);
+
+        const dot = document.createElement(&#x27;span&#x27;);
+        dot.className = &#x27;cff-state&#x27;;
+        dot.textContent = info.state === &#x27;not-found&#x27; ? &#x27;·&#x27; : &#x27;●&#x27;;
+
+        label.append(cb, rankBadge, nameEl, dot);
+        grid.appendChild(label);
+      }
+
+      section.appendChild(grid);
+      root.appendChild(section);
+    }
+
+    renderPrioritySummary();
+  }
+
+  function renderPrioritySummary() {
+    const root = document.querySelector(&#x27;#cff-priority-summary&#x27;);
+    if (!root) return;
+
+    if (!priority.length) {
+      root.textContent = &#x27;선택된 사이트 없음&#x27;;
+      return;
+    }
+
+    root.innerHTML = priority
+      .map((name, i) =&gt; `&lt;span class=&quot;cff-priority-chip&quot;&gt;${i + 1} ${shortSiteName(name)}&lt;/span&gt;`)
+      .join(&#x27;&#x27;);
+  }
+
+  function findBestAvailableSite() {
+    for (const wantedName of priority) {
+      const result = getSiteState(wantedName);
+      if (result.state === &#x27;available&#x27;) {
+        return {
+          requestedName: wantedName,
+          actualName: result.actualName || wantedName,
+          card: result.card
+        };
+      }
+    }
+    return null;
+  }
+
+  function buttons() {
+    return [...document.querySelectorAll(&#x27;button&#x27;)]
+      .filter(button =&gt; !button.closest(`#${PANEL_ID}`));
+  }
+
+  function findExactButton(wanted) {
+    return buttons().find(button =&gt; text(button) === wanted) || null;
+  }
+
+  function findSiteReservationButton() {
+    const exact = document.querySelector(&#x27;.reservation-bottom-button button&#x27;);
+    if (
+      exact &amp;&amp;
+      !exact.closest(`#${PANEL_ID}`) &amp;&amp;
+      text(exact) === &#x27;사이트 예약하기&#x27;
+    ) return exact;
+    return findExactButton(&#x27;사이트 예약하기&#x27;);
+  }
+
+  function isSiteSelected(siteName) {
+    if (getSiteState(siteName).state === &#x27;selected&#x27;) return true;
+    return !!findSiteReservationButton();
+  }
+
+  function findPolicyButton() {
+    return findExactButton(&#x27;확인하고 예약 계속하기&#x27;);
+  }
+
+  function findFinalReservationButton() {
+    return buttons().find(button =&gt; {
+      const t = text(button);
+      return (
+        t !== &#x27;사이트 예약하기&#x27; &amp;&amp;
+        /\d+\s*박/.test(t) &amp;&amp;
+        t.includes(&#x27;성인&#x27;) &amp;&amp;
+        t.endsWith(&#x27;예약하기&#x27;)
+      );
+    }) || null;
+  }
+
+  function findAgreeAll() {
+    return document.querySelector(&#x27;input#agree_all[type=&quot;checkbox&quot;]&#x27;);
+  }
+
+  function getAgreementCheckboxes() {
+    const master = findAgreeAll();
+    if (!master) return [];
+
+    const section = master.closest(&#x27;section&#x27;);
+    if (section) {
+      const boxes = [...section.querySelectorAll(&#x27;input[type=&quot;checkbox&quot;]&#x27;)];
+      if (boxes.length &gt;= 2) return boxes;
+    }
+
+    let current = master.parentElement;
+    let best = null;
+
+    for (let i = 0; i &lt; 8 &amp;&amp; current; i++) {
+      const boxes = [...current.querySelectorAll(&#x27;input[type=&quot;checkbox&quot;]&#x27;)];
+      if (boxes.length &gt;= 2) best = boxes;
+      if (boxes.length &gt;= 5 &amp;&amp; text(current).includes(&#x27;약관&#x27;)) return boxes;
+      current = current.parentElement;
+    }
+
+    return best || [master];
+  }
+
+  function allAgreementsChecked() {
+    const boxes = getAgreementCheckboxes();
+    return boxes.length &gt; 0 &amp;&amp; boxes.every(box =&gt; box.checked === true);
+  }
+
+  function clickVisibleCheckbox(checkbox) {
+    if (!checkbox) return false;
+
+    // 실제 캠핏 DOM에서 확인된 클릭 지점
+    const visual = checkbox.nextElementSibling;
+    if (visual) {
+      clickElement(visual);
+      return true;
+    }
+
+    const label = checkbox.closest(&#x27;label&#x27;);
+    if (label) {
+      clickElement(label);
+      return true;
+    }
+
+    return false;
+  }
+
+  async function agreeAll() {
+    const master = await waitFor(findAgreeAll, &#x27;모두 동의 checkbox&#x27;);
+
+    if (allAgreementsChecked()) {
+      log(&#x27;약관 전체 동의 이미 완료&#x27;, &#x27;success&#x27;);
+      return true;
+    }
+
+    log(&#x27;⑤ 모두 동의 실제 UI CLICK&#x27;);
+
+    if (!clickVisibleCheckbox(master)) {
+      throw new Error(&#x27;모두 동의 실제 클릭 UI를 찾지 못했습니다.&#x27;);
+    }
+
+    try {
+      await waitFor(
+        () =&gt; allAgreementsChecked() ? true : null,
+        &#x27;약관 전체 동의 체크&#x27;,
+        1800
+      );
+      await sleep(180);
+      if (allAgreementsChecked()) {
+        log(`약관 전체 동의 완료 (${getAgreementCheckboxes().length}개 확인)`, &#x27;success&#x27;);
+        return true;
+      }
+    } catch {}
+
+    log(&#x27;전체동의 확인 실패 → 개별 약관 보정&#x27;, &#x27;warn&#x27;);
+
+    for (const checkbox of getAgreementCheckboxes()) {
+      if (checkbox.checked) continue;
+      clickVisibleCheckbox(checkbox);
+      await sleep(35);
+    }
+
+    await waitFor(
+      () =&gt; allAgreementsChecked() ? true : null,
+      &#x27;약관 개별 체크&#x27;,
+      1800
+    );
+
+    await sleep(180);
+
+    if (!allAgreementsChecked()) {
+      throw new Error(&#x27;약관 체크 상태가 최종 검증을 통과하지 못했습니다.&#x27;);
+    }
+
+    log(`약관 전체 동의 완료 (${getAgreementCheckboxes().length}개 최종 확인)`, &#x27;success&#x27;);
+    return true;
+  }
+
+  function findPaymentButton() {
+    return buttons().find(button =&gt;
+      /^\d[\d,]*\s*원\s*결제하기$/.test(text(button))
+    ) || null;
+  }
+
+  function findEnabledPaymentButton() {
+    const button = findPaymentButton();
+    if (!button) return null;
+    if (button.disabled || button.hasAttribute(&#x27;disabled&#x27;)) return null;
+    if (button.getAttribute(&#x27;aria-disabled&#x27;) === &#x27;true&#x27;) return null;
+    return button;
+  }
+
+  function diagnose() {
+    renderSiteList();
+    log(&#x27;──── 사이트 상태 확인 ────&#x27;);
+
+    if (!priority.length) {
+      log(&#x27;사이트를 먼저 체크하세요.&#x27;, &#x27;error&#x27;);
+      return;
+    }
+
+    priority.forEach((siteName, index) =&gt; {
+      const result = getSiteState(siteName);
+      const display = result.actualName || siteName;
+
+      if (result.state === &#x27;available&#x27;) {
+        log(`${index + 1}. ${display} → 예약 가능`, &#x27;success&#x27;);
+      } else if (result.state === &#x27;selected&#x27;) {
+        log(`${index + 1}. ${display} → 선택됨`, &#x27;success&#x27;);
+      } else if (result.state === &#x27;unavailable&#x27;) {
+        log(`${index + 1}. ${display} → 현재 예약 불가`, &#x27;warn&#x27;);
+      } else {
+        log(`${index + 1}. ${siteName} → 현재 화면에서 미발견`, &#x27;warn&#x27;);
+      }
+    });
+
+    const best = findBestAvailableSite();
+    if (best) log(`★ 최우선 가능 사이트: ${best.actualName}`, &#x27;success&#x27;);
+    else log(&#x27;현재 우선순위 중 예약 가능한 사이트 없음&#x27;, &#x27;error&#x27;);
+  }
+
+  async function run(mode) {
+    if (running) {
+      log(&#x27;이미 실행 중입니다.&#x27;, &#x27;warn&#x27;);
+      return;
+    }
+
+    if (!priority.length) {
+      alert(&#x27;먼저 원하는 사이트를 체크해서 우선순위를 만들어 주세요.&#x27;);
+      return;
+    }
+
+    running = true;
+    stopRequested = false;
+    clearLog();
+
+    const started = performance.now();
+
+    try {
+      log(mode === &#x27;live&#x27; ? &#x27;===== LIVE START =====&#x27; : &#x27;===== TEST START =====&#x27;);
+      log(
+        &#x27;우선순위: &#x27; +
+        priority.map((name, i) =&gt; `${i + 1}.${shortSiteName(name)}`).join(&#x27; → &#x27;)
+      );
+
+      log(&#x27;① 예약 가능한 우선순위 사이트 탐색&#x27;);
+      const best = await waitFor(findBestAvailableSite, &#x27;예약 가능한 우선순위 사이트&#x27;);
+
+      log(`선택 대상: ${best.actualName}`, &#x27;success&#x27;);
+      clickElement(best.card);
+
+      await waitFor(
+        () =&gt; isSiteSelected(best.requestedName) ? true : null,
+        `${best.actualName} 선택 확인`,
+        5000
+      );
+
+      log(`${best.actualName} 선택 확인`, &#x27;success&#x27;);
+
+      log(&#x27;② 사이트 예약하기 대기&#x27;);
+      const siteReserve = await waitFor(findSiteReservationButton, &#x27;사이트 예약하기&#x27;);
+      clickElement(siteReserve);
+      log(&#x27;사이트 예약하기 CLICK&#x27;, &#x27;success&#x27;);
+
+      log(&#x27;③ 운영정책 페이지 대기&#x27;);
+      const policy = await waitFor(findPolicyButton, &#x27;확인하고 예약 계속하기&#x27;);
+      clickElement(policy);
+      log(&#x27;확인하고 예약 계속하기 CLICK&#x27;, &#x27;success&#x27;);
+
+      log(&#x27;④ 예약정보 페이지 대기&#x27;);
+      const reservation = await waitFor(findFinalReservationButton, &#x27;숙박/인원 예약하기&#x27;);
+      log(`예약 버튼: ${text(reservation)}`, &#x27;success&#x27;);
+      clickElement(reservation);
+      log(&#x27;예약하기 CLICK&#x27;, &#x27;success&#x27;);
+
+      log(&#x27;⑤ 결제 페이지 / 약관 대기&#x27;);
+      await agreeAll();
+
+      log(&#x27;⑥ 결제하기 버튼 대기&#x27;);
+      const payment = await waitFor(findEnabledPaymentButton, &#x27;활성화된 결제하기 버튼&#x27;, 5000);
+
+      const elapsed = ((performance.now() - started) / 1000).toFixed(3);
+      log(`결제 버튼 확인: ${text(payment)}`, &#x27;success&#x27;);
+
+      if (mode === &#x27;test&#x27;) {
+        log(`TEST 완료 · 결제 직전 정지 · ${elapsed}초`, &#x27;success&#x27;);
+        return;
+      }
+
+      log(&#x27;⚡ 결제하기 CLICK&#x27;, &#x27;live&#x27;);
+      clickElement(payment);
+
+      const finalElapsed = ((performance.now() - started) / 1000).toFixed(3);
+      log(`LIVE 완료 · ${finalElapsed}초`, &#x27;success&#x27;);
+      log(&#x27;이후 결제/인증 단계는 자동화하지 않습니다.&#x27;, &#x27;success&#x27;);
+
+    } catch (error) {
+      console.error(&#x27;[CAMPFIT FAST]&#x27;, error);
+      log(`❌ ${error.message}`, &#x27;error&#x27;);
+    } finally {
+      running = false;
+      setTimeout(renderSiteList, 300);
+    }
+  }
+
+  function resetPriority() {
+    priority = [];
+    savePriority(priority);
+    renderSiteList();
+    log(&#x27;사이트 우선순위 초기화&#x27;);
+  }
+
+  function stop() {
+    stopRequested = true;
+    log(&#x27;실행 중지 요청&#x27;, &#x27;warn&#x27;);
+  }
+
+  function installStyle() {
+    document.querySelector(`#${STYLE_ID}`)?.remove();
+
+    const style = document.createElement(&#x27;style&#x27;);
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${PANEL_ID}{
+        position:fixed;right:16px;bottom:16px;width:430px;
+        max-height:calc(100vh - 32px);overflow:hidden;z-index:2147483647;
+        background:rgba(20,20,23,.985);color:#fff;border-radius:18px;
+        box-shadow:0 20px 65px rgba(0,0,0,.42);
+        font-family:-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;
+        padding:17px;
+      }
+      #${PANEL_ID} *{box-sizing:border-box}
+      #${PANEL_ID} h2{margin:0;font-size:18px}
+      .cff-subtitle{margin-top:4px;font-size:10px;opacity:.58}
+      .cff-section-title{margin-top:13px;margin-bottom:6px;font-size:11px;font-weight:800;opacity:.85}
+      #cff-sites{
+        max-height:295px;overflow-y:auto;border:1px solid rgba(255,255,255,.12);
+        border-radius:11px;padding:9px;
+      }
+      .cff-site-group + .cff-site-group{margin-top:10px}
+      .cff-site-group-title{font-size:9px;font-weight:800;opacity:.48;margin-bottom:4px}
+      .cff-site-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+      .cff-site-item{
+        position:relative;display:flex;align-items:center;min-width:0;gap:3px;height:27px;
+        padding:3px 5px;border-radius:6px;background:rgba(255,255,255,.055);
+        cursor:pointer;font-size:9px;user-select:none;
+      }
+      .cff-site-item:hover{background:rgba(255,255,255,.11)}
+      .cff-site-item input{width:11px;height:11px;margin:0}
+      .cff-site-name{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      .cff-rank{
+        display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;
+        flex-shrink:0;border-radius:50%;background:#00dd87;color:#071c12;
+        font-weight:900;font-size:8px;
+      }
+      .cff-rank:empty{display:none}
+      .cff-state{font-size:7px;opacity:.45}
+      .cff-available .cff-state{color:#00df82;opacity:1}
+      .cff-selected .cff-state{color:#5ee7ff;opacity:1}
+      .cff-unavailable .cff-state{color:#85858c;opacity:.65}
+      #cff-priority-summary{
+        display:flex;flex-wrap:wrap;gap:4px;min-height:25px;padding:6px;border-radius:8px;
+        background:rgba(255,255,255,.045);font-size:9px;
+      }
+      .cff-priority-chip{
+        padding:3px 5px;border-radius:5px;background:rgba(0,221,135,.15);color:#77f2bd;
+      }
+      .cff-toolbar{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+      #${PANEL_ID} button{
+        border:0;border-radius:9px;padding:10px 7px;cursor:pointer;font-size:11px;font-weight:800;
+      }
+      #cff-status{grid-column:1/-1;background:#303034;color:#fff}
+      #cff-test{background:#fff;color:#111}
+      #cff-live{background:#00df82;color:#052517}
+      #cff-reset{background:#303034;color:#ddd}
+      #cff-stop{background:#555;color:#fff}
+      #cff-log{
+        margin-top:9px;padding-top:8px;border-top:1px solid rgba(255,255,255,.12);
+        max-height:145px;overflow-y:auto;font-family:Consolas,monospace;
+        font-size:9px;line-height:1.5;word-break:break-all;
+      }
+      .cff-log-success{color:#6ff0ad}
+      .cff-log-warn{color:#ffd273}
+      .cff-log-error{color:#ff8585}
+      .cff-log-live{color:#57ddff;font-weight:900}
+    `;
+    document.head.appendChild(style);
+  }
+
+  function installPanel() {
+    document.querySelector(`#${PANEL_ID}`)?.remove();
+
+    const panel = document.createElement(&#x27;div&#x27;);
+    panel.id = PANEL_ID;
+    panel.innerHTML = `
+      &lt;h2&gt;CAMPFIT FAST&lt;/h2&gt;
+      &lt;div class=&quot;cff-subtitle&quot;&gt;Hygge Forest · DOM Final v1.2&lt;/div&gt;
+
+      &lt;div class=&quot;cff-section-title&quot;&gt;사이트 선택 · 체크한 순서가 우선순위&lt;/div&gt;
+      &lt;div id=&quot;cff-sites&quot;&gt;&lt;/div&gt;
+
+      &lt;div class=&quot;cff-section-title&quot;&gt;현재 우선순위&lt;/div&gt;
+      &lt;div id=&quot;cff-priority-summary&quot;&gt;&lt;/div&gt;
+
+      &lt;div class=&quot;cff-toolbar&quot;&gt;
+        &lt;button id=&quot;cff-status&quot;&gt;🔎 현재 예약 가능 상태 갱신&lt;/button&gt;
+        &lt;button id=&quot;cff-test&quot;&gt;▶ TEST · 결제 직전&lt;/button&gt;
+        &lt;button id=&quot;cff-live&quot;&gt;⚡ LIVE · 결제하기&lt;/button&gt;
+        &lt;button id=&quot;cff-reset&quot;&gt;우선순위 초기화&lt;/button&gt;
+        &lt;button id=&quot;cff-stop&quot;&gt;실행 중지&lt;/button&gt;
+      &lt;/div&gt;
+
+      &lt;div id=&quot;cff-log&quot;&gt;&lt;/div&gt;
+    `;
+
+    document.body.appendChild(panel);
+
+    document.querySelector(&#x27;#cff-status&#x27;).addEventListener(&#x27;click&#x27;, diagnose);
+    document.querySelector(&#x27;#cff-test&#x27;).addEventListener(&#x27;click&#x27;, () =&gt; run(&#x27;test&#x27;));
+
+    document.querySelector(&#x27;#cff-live&#x27;).addEventListener(&#x27;click&#x27;, () =&gt; {
+      if (!priority.length) {
+        alert(&#x27;사이트 우선순위를 먼저 선택하세요.&#x27;);
+        return;
+      }
+
+      const list = priority
+        .map((name, i) =&gt; `${i + 1}. ${shortSiteName(name)}`)
+        .join(&#x27;\n&#x27;);
+
+      const ok = confirm(
+        `LIVE 예약을 실행합니다.\n\n우선순위\n${list}\n\n` +
+        `마지막 결제하기 버튼까지 실제 클릭합니다.\n` +
+        `결제서비스/인증 이후는 자동화하지 않습니다.\n\n실행할까요?`
+      );
+
+      if (ok) run(&#x27;live&#x27;);
+    });
+
+    document.querySelector(&#x27;#cff-reset&#x27;).addEventListener(&#x27;click&#x27;, resetPriority);
+    document.querySelector(&#x27;#cff-stop&#x27;).addEventListener(&#x27;click&#x27;, stop);
+
+    renderSiteList();
+    log(&#x27;CAMPFIT FAST v1.2 준비 완료&#x27;);
+  }
+
+  let renderTimer = null;
+
+  function startPageObserver() {
+    const target = document.querySelector(&#x27;#root&#x27;);
+    if (!target) return;
+
+    const observer = new MutationObserver(() =&gt; {
+      if (running) return;
+      clearTimeout(renderTimer);
+      renderTimer = setTimeout(renderSiteList, 180);
+    });
+
+    observer.observe(target, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [&#x27;class&#x27;]
+    });
+  }
+
+  function boot() {
+    installStyle();
+    installPanel();
+    startPageObserver();
+  }
+
+  if (document.readyState === &#x27;loading&#x27;) {
+    document.addEventListener(&#x27;DOMContentLoaded&#x27;, boot, { once: true });
+  } else {
+    boot();
+  }
+})();</textarea>
   </div>
   <div class="note">“코드 복사”를 누르면 위 전체 코드가 클립보드에 복사됩니다. “전체 코드 보기”를 누르면 직접 드래그해서 복사할 수도 있습니다.</div>
 
@@ -1070,36 +1063,26 @@ const fullCode = document.getElementById('fullCode');
 const toggleCode = document.getElementById('toggleCode');
 const copyCode = document.getElementById('copyCode');
 
-toggleCode.addEventListener('click', () => {{
+toggleCode.addEventListener('click', () => {
   fullCode.classList.toggle('show');
   toggleCode.textContent = fullCode.classList.contains('show') ? '코드 접기' : '전체 코드 보기';
-}});
+});
 
-copyCode.addEventListener('click', async () => {{
-  try {{
+copyCode.addEventListener('click', async () => {
+  try {
     await navigator.clipboard.writeText(fullCode.value);
     const old = copyCode.textContent;
     copyCode.textContent = '복사 완료 ✓';
     setTimeout(() => copyCode.textContent = old, 1600);
-  }} catch (e) {{
+  } catch (e) {
     fullCode.classList.add('show');
     fullCode.focus();
     fullCode.select();
     document.execCommand('copy');
     copyCode.textContent = '복사 완료 ✓';
     setTimeout(() => copyCode.textContent = '코드 복사', 1600);
-  }}
-}});
+  }
+});
 </script>
 </body>
-</html>'''
-
-out = Path("/mnt/data/index.html")
-out.write_text(page, encoding="utf-8")
-
-# Also write a standalone userscript copy for sanity checking only (not required for the webpage flow).
-jsout = Path("/mnt/data/campfit-fast.user.js")
-jsout.write_text(userscript, encoding="utf-8")
-
-print(out)
-print(jsout)
+</html>
